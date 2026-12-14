@@ -1,6 +1,8 @@
 """CP3 · Khử mẫu gần trùng, chống rò rỉ tập kiểm định và tính cỡ mẫu hiệu dụng (ESS)."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 
@@ -10,7 +12,11 @@ def cosine_sim_matrix(A: np.ndarray, B: np.ndarray) -> np.ndarray:
     An toàn với vector không (chia cho max(||v||_2, 1e-12)).
     Ví dụ: A = [[1, 0]], B = [[1, 1], [0, 2]] -> [[0.707107, 0.0]].
     """
-    raise NotImplementedError("TODO CP3: cosine_sim_matrix")
+    A = np.atleast_2d(np.asarray(A, dtype=float))
+    B = np.atleast_2d(np.asarray(B, dtype=float))
+    na = np.maximum(np.linalg.norm(A, axis=1, keepdims=True), 1e-12)
+    nb = np.maximum(np.linalg.norm(B, axis=1, keepdims=True), 1e-12)
+    return (A / na) @ (B / nb).T
 
 
 def dedup_and_decontaminate(
@@ -32,7 +38,34 @@ def dedup_and_decontaminate(
     Trả về `(final_keep_mask, stats)` với `stats` gồm:
         `candidates_in`, `dropped_val_leak`, `dropped_duplicate`, `kept_final`.
     """
-    raise NotImplementedError("TODO CP3: dedup_and_decontaminate")
+    embs = np.asarray(embs, dtype=float)
+    cand = np.asarray(candidate_mask, dtype=bool).ravel()
+    val_embs = np.asarray(val_embs, dtype=float)
+    idx = np.where(cand)[0]
+    keep = np.zeros(len(embs), dtype=bool)
+    stats = {"candidates_in": int(len(idx)), "dropped_val_leak": 0, "dropped_duplicate": 0, "kept_final": 0}
+    if len(idx) == 0:
+        return keep, stats
+
+    # 1. Chống rò rỉ sang tập kiểm định thật
+    if val_embs.size > 0 and len(val_embs) > 0:
+        max_val = cosine_sim_matrix(embs[idx], val_embs.reshape(len(val_embs), -1)).max(axis=1)
+        leak = max_val >= leak_thresh
+        stats["dropped_val_leak"] = int(np.sum(leak))
+        idx = idx[~leak]
+
+    # 2. Khử trùng lặp tham lam theo thứ tự chỉ số tăng dần, chỉ so với các mẫu đã giữ
+    if len(idx) > 0:
+        S = cosine_sim_matrix(embs[idx], embs[idx])
+        kept_local: list[int] = []
+        for j in range(len(idx)):
+            if kept_local and float(np.max(S[j, kept_local])) >= dup_thresh:
+                stats["dropped_duplicate"] += 1
+            else:
+                kept_local.append(j)
+        keep[idx[kept_local]] = True
+    stats["kept_final"] = int(np.sum(keep))
+    return keep, stats
 
 
 def effective_sample_size(weights: np.ndarray) -> float:
@@ -42,7 +75,14 @@ def effective_sample_size(weights: np.ndarray) -> float:
     tổng số lượt mẫu = 1180, nhưng sum(w^2) = 980 + 2000 = 2980 -> ESS = 1180^2 / 2980 ≈ 467.25.
     Trả về 0.0 nếu mảng rỗng hoặc tổng trọng số <= 0.
     """
-    raise NotImplementedError("TODO CP3: effective_sample_size")
+    w = np.asarray(weights, dtype=float).ravel()
+    if w.size == 0:
+        return 0.0
+    s1 = float(np.sum(w))
+    s2 = float(np.sum(w ** 2))
+    if s1 <= 0.0 or s2 <= 0.0:
+        return 0.0
+    return s1 * s1 / s2
 
 
 def select_informative_budget(
@@ -66,4 +106,30 @@ def select_informative_budget(
            theo `u_i` GIẢM DẦN (hoà thì chỉ số `i` nhỏ hơn đứng trước).
         5. Trả về mảng bool `selected_mask` dài bằng `len(labels)`.
     """
-    raise NotImplementedError("TODO CP3: select_informative_budget")
+    labels = np.asarray(labels).astype(int).ravel()
+    p = np.asarray(v1_probs, dtype=float).ravel()
+    keep_mask = np.asarray(keep_mask, dtype=bool).ravel()
+    n = len(labels)
+    selected = np.zeros(n, dtype=bool)
+    cand = np.where(keep_mask)[0]
+    if len(cand) <= budget_k:
+        selected[cand] = True
+        return selected
+
+    u = 1.0 - np.abs(2.0 * p - 1.0)
+
+    def _order(ix: np.ndarray) -> np.ndarray:
+        # u giảm dần, hoà thì chỉ số nhỏ trước (lexsort: khoá cuối là khoá chính)
+        return ix[np.lexsort((ix, -u[ix]))]
+
+    pos = _order(cand[labels[cand] == 1])
+    neg = _order(cand[labels[cand] == 0])
+    q = int(math.floor(budget_k * min_class_ratio))
+    chosen = list(pos[:q]) + list(neg[:q])
+    chosen = chosen[:budget_k]
+    selected[chosen] = True
+    remaining = budget_k - int(np.sum(selected))
+    if remaining > 0:
+        rest = _order(cand[~selected[cand]])
+        selected[rest[:remaining]] = True
+    return selected
